@@ -679,6 +679,23 @@ contains
     end if
   end function trap_g
 
+  function trap_loglog_clamped(x, y, xnew) result(ynew)
+    ! log-log interpolation with the target frequencies clamped to the table range
+    ! (the emissivity frequency grid of a species can extend beyond its opacity table)
+    implicit none
+    real(dp), intent(in) :: x(:), y(:), xnew(:)
+    real(dp) :: ynew(size(xnew))
+    ynew = interp1d_loglog(x, y, min(max(xnew, x(1)), x(size(x))))
+  end function trap_loglog_clamped
+
+  function trap_loglin_clamped(x, y, xnew) result(ynew)
+    ! as above, linear in y (albedo can be zero)
+    implicit none
+    real(dp), intent(in) :: x(:), y(:), xnew(:)
+    real(dp) :: ynew(size(xnew))
+    ynew = interp1d_loglin(x, y, min(max(xnew, x(1)), x(size(x))))
+  end function trap_loglin_clamped
+
   subroutine trap_bin(chi1, chi2, kap1, kap2, alb1, alb2, rho, h, pesc, dep, alb)
     ! Simpson average over a frequency bin (opacities log-interpolated between
     ! the nodes, as update_optconsts does) of the probability pesc that a leg
@@ -754,9 +771,9 @@ contains
        allocate(trap_tab(n_dust))
        do s=1,n_dust
           trap_tab(s)%nu = d(s)%j_nu(1)%x
-          trap_tab(s)%chi = interp1d_loglog(d(s)%nu, d(s)%chi_nu, trap_tab(s)%nu)
-          trap_tab(s)%kappa = interp1d_loglog(d(s)%nu, d(s)%kappa_nu, trap_tab(s)%nu)
-          trap_tab(s)%alb = interp1d_loglog(d(s)%nu, d(s)%albedo_nu, trap_tab(s)%nu)
+          trap_tab(s)%chi = trap_loglog_clamped(d(s)%nu, d(s)%chi_nu, trap_tab(s)%nu)
+          trap_tab(s)%kappa = trap_loglog_clamped(d(s)%nu, d(s)%kappa_nu, trap_tab(s)%nu)
+          trap_tab(s)%alb = trap_loglin_clamped(d(s)%nu, d(s)%albedo_nu, trap_tab(s)%nu)
        end do
     end if
 
@@ -794,7 +811,7 @@ contains
        eligible = .true.
        do s=1,n_dust
           if(s == idom .or. density(ic, s) <= 0._dp) cycle
-          chi_s = interp1d_loglog(d(s)%nu, d(s)%chi_nu, trap_tab(idom)%nu)
+          chi_s = trap_loglog_clamped(d(s)%nu, d(s)%chi_nu, trap_tab(idom)%nu)
           if(any(density(ic, s) * chi_s > 0.05_dp * density(ic, idom) * trap_tab(idom)%chi)) then
              eligible = .false.
              exit
