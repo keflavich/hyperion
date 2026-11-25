@@ -99,6 +99,7 @@ module grid_physics
   logical :: trap_iter_active = .false.
   real(dp) :: trap_pmax = 0._dp
   real(dp) :: trap_hfac = 0.5_dp
+  integer :: trap_nch = 0
   integer, allocatable :: trap_idx(:)
   integer, allocatable :: trap_sp(:)
   real(dp), allocatable :: trap_dep(:), trap_ncyc(:)
@@ -731,6 +732,76 @@ contains
     end do
   end subroutine trap_bin
 
+  subroutine trap_bin_chords(chi1, chi2, kap1, kap2, alb1, alb2, rho, chord, nch, pesc, dep, alb)
+    ! As trap_bin, but the escape probability and the deposit are averaged over
+    ! a sample of nch chord lengths (emission point uniform in the cell volume,
+    ! isotropic direction, distance to the cell wall) instead of one chord h.
+    implicit none
+    real(dp), intent(in)  :: chi1, chi2, kap1, kap2, alb1, alb2, rho
+    integer, intent(in)   :: nch
+    real(dp), intent(in)  :: chord(nch)
+    real(dp), intent(out) :: pesc, dep, alb
+    integer :: q, i
+    real(dp) :: t, wq, chit, kapt, albt, w, x, ps, gs
+    pesc = 0._dp
+    dep = 0._dp
+    alb = 0._dp
+    do q=1,3
+       t = 0.5_dp * real(q - 1, dp)
+       wq = merge(4._dp / 6._dp, 1._dp / 6._dp, q == 2)
+       if(chi1 > 0._dp .and. chi2 > 0._dp) then
+          chit = chi1**(1._dp - t) * chi2**t
+       else
+          chit = (1._dp - t) * chi1 + t * chi2
+       end if
+       if(kap1 > 0._dp .and. kap2 > 0._dp) then
+          kapt = kap1**(1._dp - t) * kap2**t
+       else
+          kapt = (1._dp - t) * kap1 + t * kap2
+       end if
+       albt = (1._dp - t) * alb1 + t * alb2
+       w = rho * chit
+       ps = 0._dp
+       gs = 0._dp
+       do i=1,nch
+          x = w * chord(i)
+          ps = ps + exp(-x)
+          gs = gs + trap_g(x)
+       end do
+       pesc = pesc + wq * ps / real(nch, dp)
+       if(chit > 0._dp) dep = dep + wq * (gs / real(nch, dp)) * kapt / (w * (1._dp - albt))
+       alb = alb + wq * albt
+    end do
+  end subroutine trap_bin_chords
+
+  subroutine trap_sample_chords(ic, nch, chord)
+    ! Chord lengths for nch random emission points (uniform in the cell volume)
+    ! and isotropic directions: distance from the point to the cell wall along
+    ! the direction.  Uses the random number generator of the calling rank, so
+    ! the tables differ slightly between ranks (sampling noise only).
+    implicit none
+    integer, intent(in) :: ic, nch
+    real(dp), intent(out) :: chord(nch)
+    integer :: i
+    type(photon) :: p
+    type(angle3d_dp) :: a
+    type(wall_id) :: id_min
+    logical :: radial
+    real(dp) :: tmin
+    p%icell = new_grid_cell(ic, geo)
+    do i=1,nch
+       call random_position_cell(p%icell, p%r)
+       call random_sphere_angle3d(a)
+       call angle3d_to_vector3d(a, p%v)
+       p%on_wall = .false.
+       p%on_wall_id = no_wall
+       radial = (p%r .dot. p%v) > 0.
+       call find_wall(p, radial, tmin, id_min)
+       if(id_min == no_wall) call error("trap_sample_chords", "no wall found for a sampled chord")
+       chord(i) = tmin
+    end do
+  end subroutine trap_sample_chords
+
   subroutine trap_prepare(deposit)
 
     ! Build, for the current specific energies, the list of trapped cells and
@@ -744,7 +815,7 @@ contains
     integer :: blen, bstat
     integer :: ic, s, k, n, nt, idom, jid, idir, n_cand, n_mixed, n_opaque, n_scat
     real(dp) :: rho, h, hmin, mk, pbar, num, frac, score, best, pe, dp_, ab, amass
-    real(dp), allocatable :: ec(:), chi_s(:), pbar_list(:)
+    real(dp), allocatable :: ec(:), chi_s(:), pbar_list(:), chord(:)
     integer, allocatable :: tmp_sp(:)
     real(dp), allocatable :: tmp_dep(:), tmp_ncyc(:)
     type(trap_row_t), allocatable :: rows(:)
@@ -760,6 +831,8 @@ contains
        end if
        call get_environment_variable('HYPERION_TRAP_H', buf, blen, bstat)
        if(bstat == 0 .and. blen > 0) read(buf, *) trap_hfac
+       call get_environment_variable('HYPERION_TRAP_CHORDS', buf, blen, bstat)
+       if(bstat == 0 .and. blen > 0) read(buf, *) trap_nch
     end if
 
     trap_iter_active = .false.
@@ -829,6 +902,10 @@ contains
           hmin = min(hmin, cell_width(cell, idir))
        end do
        h = trap_hfac * hmin
+       if(trap_nch > 0) then
+          if(.not.allocated(chord)) allocate(chord(trap_nch))
+          call trap_sample_chords(ic, trap_nch, chord)
+       end if
 
        jid = jnu_var_id(ic, idom)
        frac = jnu_var_frac(ic, idom)
@@ -842,9 +919,15 @@ contains
        do k=1,n-1
           mk = (1._dp - frac) * (d(idom)%j_nu(jid)%cdf(k+1) - d(idom)%j_nu(jid)%cdf(k)) &
                & + frac * (d(idom)%j_nu(jid+1)%cdf(k+1) - d(idom)%j_nu(jid+1)%cdf(k))
-          call trap_bin(trap_tab(idom)%chi(k), trap_tab(idom)%chi(k+1), &
-               &        trap_tab(idom)%kappa(k), trap_tab(idom)%kappa(k+1), &
-               &        trap_tab(idom)%alb(k), trap_tab(idom)%alb(k+1), rho, h, pe, dp_, ab)
+          if(trap_nch > 0) then
+             call trap_bin_chords(trap_tab(idom)%chi(k), trap_tab(idom)%chi(k+1), &
+                  &        trap_tab(idom)%kappa(k), trap_tab(idom)%kappa(k+1), &
+                  &        trap_tab(idom)%alb(k), trap_tab(idom)%alb(k+1), rho, chord, trap_nch, pe, dp_, ab)
+          else
+             call trap_bin(trap_tab(idom)%chi(k), trap_tab(idom)%chi(k+1), &
+                  &        trap_tab(idom)%kappa(k), trap_tab(idom)%kappa(k+1), &
+                  &        trap_tab(idom)%alb(k), trap_tab(idom)%alb(k+1), rho, h, pe, dp_, ab)
+          end if
           pbar = pbar + mk * pe
           num = num + mk * dp_
           amass = amass + mk * ab
@@ -887,8 +970,13 @@ contains
     trap_sum_ncyc = 0._dp
 
     if(main_process()) then
-       write(*,'(" [trap] ",I0," of ",I0," cells with one dominant species are trapped (P < ",ES8.1,", h = ",F5.2," x thinnest width); ",I0," mixed-species, ",I0," scattering and ",I0," fully opaque cells left alone")') &
-            & nt, n_cand, trap_pmax, trap_hfac, n_mixed, n_scat, n_opaque
+       if(trap_nch > 0) then
+          write(*,'(" [trap] ",I0," of ",I0," cells with one dominant species are trapped (P < ",ES8.1,", chord-sampled escape, ",I0," chords per cell); ",I0," mixed-species, ",I0," scattering and ",I0," fully opaque cells left alone")') &
+               & nt, n_cand, trap_pmax, trap_nch, n_mixed, n_scat, n_opaque
+       else
+          write(*,'(" [trap] ",I0," of ",I0," cells with one dominant species are trapped (P < ",ES8.1,", h = ",F5.2," x thinnest width); ",I0," mixed-species, ",I0," scattering and ",I0," fully opaque cells left alone")') &
+               & nt, n_cand, trap_pmax, trap_hfac, n_mixed, n_scat, n_opaque
+       end if
        if(nt > 0) write(*,'(" [trap] P min / median / max ",3ES10.2,";  expected cycles skipped per absorption: median ",ES10.2,", max ",ES10.2)') &
             & minval(pbar_list(1:nt)), pbar_list(max(1,nt/2)), maxval(pbar_list(1:nt)), trap_ncyc(max(1,nt/2)), maxval(trap_ncyc)
     end if
