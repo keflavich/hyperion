@@ -5,7 +5,7 @@ module grid_propagate
   use type_grid_cell
   use dust_main, only : n_dust
   use grid_geometry, only : escaped, find_wall, in_correct_cell, next_cell, opposite_wall
-  use grid_physics, only : specific_energy_sum, specific_energy_sum_spectrum, log_nu_bin_edges, density, n_photons, last_photon_id
+  use grid_physics, only : specific_energy_sum, specific_energy_sum_spectrum, log_nu_bin_edges, density, n_photons, last_photon_id, trap_cond_note
   use sources
   use counters
   use settings, only : frac_check => propagation_check_frequency, compute_specific_energy_spectrum
@@ -59,6 +59,7 @@ contains
        chi_rho_total = chi_rho_total + p%current_chi(id) * density(p%icell%ic, id)
     end do
     tau = tau + chi_rho_total * tmin
+    call trap_cond_note(p, tmin)
 
   end subroutine trap_tau_wall
 

@@ -29,7 +29,7 @@ module grid_physics
   public :: precompute_jnu_var
   public :: tau_inv_planck_to_closest_wall
   public :: specific_energy_converged
-  public :: trap_on, trap_prepare, trap_emit, trap_report
+  public :: trap_on, trap_prepare, trap_emit, trap_report, trap_cond_note
 
   ! Density (immutable)
   real(dp),allocatable,target, public :: density(:,:)
@@ -107,6 +107,20 @@ module grid_physics
   type(trap_sp_t), allocatable :: trap_tab(:)
   integer(idp) :: trap_n_calls = 0_idp
   real(dp) :: trap_sum_ncyc = 0._dp
+  ! TES debugging (plan 2026-11-25 "TES DEBUG"):
+  !  HYPERION_TRAP_FIXH2=1     the conditioned leg gets no stock deposit in its own cell (trap_cond_note takes it back) and the
+  !                            per-call chain deposit D includes the exact escape-leg term <x exp(-x)> (needs HYPERION_TRAP_CHORDS)
+  !  HYPERION_TRAP_DIAG=<pfx>  per rank and Lucy iteration, <pfx>_iterNN_rankNNN.bin = int64 n_cells, int64 n_dust, trap_dg(n_cells,7),
+  !                            specific_energy_sum(n_cells,n_dust) (before the MPI collection); trap_dg columns: 1 calls, 2 sum E,
+  !                            3 sum E*trap_dep (chain deposit), 4 sum tmin*kappa*E (stock deposit of the conditioned legs in their own
+  !                            cell), 5 sum E*tmin (their in-cell path), 6 sum E*r and 8 sum E*r^2 at the emission point (the distance
+  !                            to the closest wall of the spherical module also counts the pole cones, so the radius is stored),
+  !                            7 sum E*expected skipped cycles
+  logical :: trap_fixh2 = .false.
+  logical :: trap_diag = .false.
+  character(len=256) :: trap_diag_prefix = ''
+  integer :: trap_diag_iter = 0
+  real(dp), allocatable :: trap_dg(:,:)
 
 
 
@@ -732,7 +746,7 @@ contains
     end do
   end subroutine trap_bin
 
-  subroutine trap_bin_chords(chi1, chi2, kap1, kap2, alb1, alb2, rho, chord, nch, pesc, dep, alb)
+  subroutine trap_bin_chords(chi1, chi2, kap1, kap2, alb1, alb2, rho, chord, nch, pesc, dep, alb, desc)
     ! As trap_bin, but the escape probability and the deposit are averaged over
     ! a sample of nch chord lengths (emission point uniform in the cell volume,
     ! isotropic direction, distance to the cell wall) instead of one chord h.
@@ -740,12 +754,13 @@ contains
     real(dp), intent(in)  :: chi1, chi2, kap1, kap2, alb1, alb2, rho
     integer, intent(in)   :: nch
     real(dp), intent(in)  :: chord(nch)
-    real(dp), intent(out) :: pesc, dep, alb
+    real(dp), intent(out) :: pesc, dep, alb, desc
     integer :: q, i
-    real(dp) :: t, wq, chit, kapt, albt, w, x, ps, gs
+    real(dp) :: t, wq, chit, kapt, albt, w, x, ps, gs, xs
     pesc = 0._dp
     dep = 0._dp
     alb = 0._dp
+    desc = 0._dp     ! expected stock deposit of the leg that reaches the wall (x exp(-x) kappa / (rho chi)), used by HYPERION_TRAP_FIXH2
     do q=1,3
        t = 0.5_dp * real(q - 1, dp)
        wq = merge(4._dp / 6._dp, 1._dp / 6._dp, q == 2)
@@ -763,13 +778,16 @@ contains
        w = rho * chit
        ps = 0._dp
        gs = 0._dp
+       xs = 0._dp
        do i=1,nch
           x = w * chord(i)
           ps = ps + exp(-x)
           gs = gs + trap_g(x)
+          xs = xs + x * exp(-x)
        end do
        pesc = pesc + wq * ps / real(nch, dp)
        if(chit > 0._dp) dep = dep + wq * (gs / real(nch, dp)) * kapt / (w * (1._dp - albt))
+       if(chit > 0._dp) desc = desc + wq * (xs / real(nch, dp)) * kapt / w
        alb = alb + wq * albt
     end do
   end subroutine trap_bin_chords
@@ -814,7 +832,7 @@ contains
     character(len=64) :: buf
     integer :: blen, bstat
     integer :: ic, s, k, n, nt, idom, jid, idir, n_cand, n_mixed, n_opaque, n_scat
-    real(dp) :: rho, h, hmin, mk, pbar, num, frac, score, best, pe, dp_, ab, amass
+    real(dp) :: rho, h, hmin, mk, pbar, num, frac, score, best, pe, dp_, ab, amass, de_, numesc
     real(dp), allocatable :: ec(:), chi_s(:), pbar_list(:), chord(:)
     integer, allocatable :: tmp_sp(:)
     real(dp), allocatable :: tmp_dep(:), tmp_ncyc(:)
@@ -833,6 +851,11 @@ contains
        if(bstat == 0 .and. blen > 0) read(buf, *) trap_hfac
        call get_environment_variable('HYPERION_TRAP_CHORDS', buf, blen, bstat)
        if(bstat == 0 .and. blen > 0) read(buf, *) trap_nch
+       call get_environment_variable('HYPERION_TRAP_FIXH2', buf, blen, bstat)
+       if(bstat == 0 .and. blen > 0) trap_fixh2 = trap_on
+       call get_environment_variable('HYPERION_TRAP_DIAG', trap_diag_prefix, blen, bstat)
+       if(bstat == 0 .and. blen > 0) trap_diag = trap_on
+       if(trap_fixh2 .and. trap_nch <= 0) call error("trap_prepare", "HYPERION_TRAP_FIXH2 needs HYPERION_TRAP_CHORDS > 0")
     end if
 
     trap_iter_active = .false.
@@ -915,6 +938,7 @@ contains
        ec(1) = 0._dp
        pbar = 0._dp
        num = 0._dp
+       numesc = 0._dp
        amass = 0._dp
        do k=1,n-1
           mk = (1._dp - frac) * (d(idom)%j_nu(jid)%cdf(k+1) - d(idom)%j_nu(jid)%cdf(k)) &
@@ -922,7 +946,8 @@ contains
           if(trap_nch > 0) then
              call trap_bin_chords(trap_tab(idom)%chi(k), trap_tab(idom)%chi(k+1), &
                   &        trap_tab(idom)%kappa(k), trap_tab(idom)%kappa(k+1), &
-                  &        trap_tab(idom)%alb(k), trap_tab(idom)%alb(k+1), rho, chord, trap_nch, pe, dp_, ab)
+                  &        trap_tab(idom)%alb(k), trap_tab(idom)%alb(k+1), rho, chord, trap_nch, pe, dp_, ab, de_)
+             numesc = numesc + mk * de_
           else
              call trap_bin(trap_tab(idom)%chi(k), trap_tab(idom)%chi(k+1), &
                   &        trap_tab(idom)%kappa(k), trap_tab(idom)%kappa(k+1), &
@@ -948,7 +973,11 @@ contains
        nt = nt + 1
        trap_idx(ic) = nt
        tmp_sp(nt) = idom
-       tmp_dep(nt) = num / pbar
+       if(trap_fixh2) then
+          tmp_dep(nt) = (num + numesc) / pbar
+       else
+          tmp_dep(nt) = num / pbar
+       end if
        tmp_ncyc(nt) = (1._dp - pbar) / pbar
        pbar_list(nt) = pbar
        ec = ec / ec(n)
@@ -966,6 +995,11 @@ contains
 
     trap_deposit = deposit
     trap_iter_active = .true.
+    if(trap_diag .and. deposit) then
+       if(.not.allocated(trap_dg)) allocate(trap_dg(geo%n_cells, 8))
+       trap_dg = 0._dp
+       trap_diag_iter = trap_diag_iter + 1
+    end if
     trap_n_calls = 0_idp
     trap_sum_ncyc = 0._dp
 
@@ -1022,6 +1056,12 @@ contains
     call random_sphere_angle3d(a)
 
     if(trap_deposit) specific_energy_sum(ic, id_abs) = specific_energy_sum(ic, id_abs) + trap_dep(it) * energy
+    if(trap_diag .and. trap_deposit) then
+       trap_dg(ic, 1) = trap_dg(ic, 1) + 1._dp
+       trap_dg(ic, 2) = trap_dg(ic, 2) + energy
+       trap_dg(ic, 3) = trap_dg(ic, 3) + trap_dep(it) * energy
+       trap_dg(ic, 7) = trap_dg(ic, 7) + trap_ncyc(it) * energy
+    end if
 
     trap_n_calls = trap_n_calls + 1_idp
     trap_sum_ncyc = trap_sum_ncyc + trap_ncyc(it)
@@ -1029,8 +1069,43 @@ contains
 
   end function trap_emit
 
+  subroutine trap_cond_note(p, tmin)
+    ! Called by trap_tau_wall for a conditioned leg that will cross the cell wall after tmin: the stock deposit it will make in its
+    ! own cell is tmin * kappa * E per species.  HYPERION_TRAP_FIXH2 takes it back; HYPERION_TRAP_DIAG records it.
+    implicit none
+    type(photon), intent(in) :: p
+    real(dp), intent(in) :: tmin
+    integer :: ic, id, it
+    if(.not.(trap_fixh2 .or. trap_diag)) return
+    if(.not.trap_deposit) return
+    ic = p%icell%ic
+    if(trap_fixh2) then
+       do id=1,n_dust
+          if(density(ic, id) > 0._dp) specific_energy_sum(ic, id) = specific_energy_sum(ic, id) - tmin * p%current_kappa(id) * p%energy
+       end do
+    end if
+    if(trap_diag .and. allocated(trap_dg)) then
+       it = trap_idx(ic)
+       if(it > 0) then
+          id = trap_sp(it)
+          trap_dg(ic, 4) = trap_dg(ic, 4) + tmin * p%current_kappa(id) * p%energy
+          trap_dg(ic, 5) = trap_dg(ic, 5) + p%energy * tmin
+          trap_dg(ic, 6) = trap_dg(ic, 6) + p%energy * sqrt(p%r .dot. p%r)
+          trap_dg(ic, 8) = trap_dg(ic, 8) + p%energy * (p%r .dot. p%r)
+       end if
+    end if
+  end subroutine trap_cond_note
+
   subroutine trap_report()
     implicit none
+    character(len=512) :: fn
+    integer :: u
+    if(trap_diag .and. trap_iter_active .and. trap_deposit .and. allocated(trap_dg)) then
+       write(fn, '(A,"_iter",I2.2,"_rank",I3.3,".bin")') trim(trap_diag_prefix), trap_diag_iter, rank
+       open(newunit=u, file=trim(fn), access='stream', form='unformatted', status='replace')
+       write(u) int(geo%n_cells, 8), int(n_dust, 8), trap_dg, specific_energy_sum
+       close(u)
+    end if
     if(trap_iter_active .and. main_process()) then
        if(trap_n_calls > 0) then
           write(*,'(" [trap] rank 0: ",I0," accelerated absorptions, mean expected cycles skipped ",ES10.3)') &
