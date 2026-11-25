@@ -22,10 +22,13 @@ module iteration_final
 
   use grid_physics, only : tau_inv_planck_to_closest_wall, &
        &                   precompute_jnu_var, &
-       &                   update_alpha_inv_planck
+       &                   update_alpha_inv_planck, &
+       &                   trap_prepare, &
+       &                   trap_report
 
   use grid_propagate, only : grid_escape_tau, &
-       &                     grid_integrate_noenergy
+       &                     grid_integrate_noenergy, &
+       &                     trap_tau_wall
 
   use grid_mrw, only : prepare_mrw, grid_do_mrw_noenergy
 
@@ -100,6 +103,7 @@ contains
     end if
 
     call precompute_jnu_var()
+    call trap_prepare(.false.)
 
     call mp_join()
 
@@ -147,6 +151,8 @@ contains
     if(make_peeled_images) call peeled_images_adjust_scale(energy_total/energy_current)
 
     call do_dust_photon_pass(n_photons_chunk, peeloff_scattering_only)
+
+    call trap_report()
 
   end subroutine do_final
 
@@ -297,6 +303,7 @@ contains
        end if
 
        ! Propagate the optical depth sampled
+       call trap_tau_wall(p, tau)
        call grid_integrate_noenergy(p,tau,tau_achieved)
 
        if(p%reabsorbed) then

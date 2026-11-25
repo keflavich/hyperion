@@ -29,6 +29,7 @@ module grid_physics
   public :: precompute_jnu_var
   public :: tau_inv_planck_to_closest_wall
   public :: specific_energy_converged
+  public :: trap_on, trap_prepare, trap_emit, trap_report
 
   ! Density (immutable)
   real(dp),allocatable,target, public :: density(:,:)
@@ -73,6 +74,38 @@ module grid_physics
 
 
   type(pdf_discrete_dp) :: absorption
+
+  ! ------------------------------------------------------------------------
+  ! TES: trapped-cell escape sampling (DRAFT, untested).  Off unless the
+  ! environment variable HYPERION_TRAP_PMAX is set to a probability, e.g.
+  ! 1e-3.  A cell is "trapped" when the probability that a re-emitted packet
+  ! leaves it, P = sum_k m_k exp(-rho chi_k h), is below that value (m_k =
+  ! emissivity mass in frequency bin k, h = HYPERION_TRAP_H (default 0.5)
+  ! times the thinnest cell width).  An absorption by the cell's dominant
+  ! species is then replaced by (i) the expected deposit of the skipped
+  ! absorb/re-emit cycles, (1-P)/P cycles x mean path x kappa, and (ii) a
+  ! re-emission drawn from the escaping part of the emissivity, with the next
+  ! leg conditioned to reach the cell wall.  See TRAP_ESCAPE_DESIGN.md.
+  ! ------------------------------------------------------------------------
+  type trap_row_t
+     real(dp), allocatable :: ecdf(:)
+  end type trap_row_t
+  type trap_sp_t
+     real(dp), allocatable :: nu(:), chi(:), kappa(:), alb(:)
+  end type trap_sp_t
+  logical :: trap_on = .false.
+  logical :: trap_deposit = .false.
+  logical :: trap_checked = .false.
+  logical :: trap_iter_active = .false.
+  real(dp) :: trap_pmax = 0._dp
+  real(dp) :: trap_hfac = 0.5_dp
+  integer, allocatable :: trap_idx(:)
+  integer, allocatable :: trap_sp(:)
+  real(dp), allocatable :: trap_dep(:), trap_ncyc(:)
+  type(trap_row_t), allocatable :: trap_row(:)
+  type(trap_sp_t), allocatable :: trap_tab(:)
+  integer(idp) :: trap_n_calls = 0_idp
+  real(dp) :: trap_sum_ncyc = 0._dp
 
 
 
@@ -627,6 +660,282 @@ contains
     end do
 
   end subroutine precompute_jnu_var
+
+
+  ! ------------------------------------------------------------------------
+  ! TES helpers
+  ! ------------------------------------------------------------------------
+
+  real(dp) function trap_g(x) result(g)
+    ! g(x) = 1 - (1 + x) exp(-x): (probability of interacting inside a path of
+    ! optical depth x) x (mean path / (1 / rho chi)), the deposit weight of an
+    ! absorbed leg
+    implicit none
+    real(dp), intent(in) :: x
+    if(x < 1.e-3_dp) then
+       g = 0.5_dp * x * x * (1._dp - 2._dp * x / 3._dp)
+    else
+       g = 1._dp - (1._dp + x) * exp(-x)
+    end if
+  end function trap_g
+
+  subroutine trap_bin(chi1, chi2, kap1, kap2, alb1, alb2, rho, h, pesc, dep, alb)
+    ! Simpson average over a frequency bin (opacities log-interpolated between
+    ! the nodes, as update_optconsts does) of the probability pesc that a leg
+    ! leaves a cell of escape length h without interacting, and of the mean
+    ! deposit kappa * path / (1 - albedo) of a leg that interacts [cm3/g] (times
+    ! the probability of interacting).  alb = bin-average albedo.
+    implicit none
+    real(dp), intent(in)  :: chi1, chi2, kap1, kap2, alb1, alb2, rho, h
+    real(dp), intent(out) :: pesc, dep, alb
+    integer :: q
+    real(dp) :: t, wq, chit, kapt, albt, x
+    pesc = 0._dp
+    dep = 0._dp
+    alb = 0._dp
+    do q=1,3
+       t = 0.5_dp * real(q - 1, dp)
+       wq = merge(4._dp / 6._dp, 1._dp / 6._dp, q == 2)
+       if(chi1 > 0._dp .and. chi2 > 0._dp) then
+          chit = chi1**(1._dp - t) * chi2**t
+       else
+          chit = (1._dp - t) * chi1 + t * chi2
+       end if
+       if(kap1 > 0._dp .and. kap2 > 0._dp) then
+          kapt = kap1**(1._dp - t) * kap2**t
+       else
+          kapt = (1._dp - t) * kap1 + t * kap2
+       end if
+       albt = (1._dp - t) * alb1 + t * alb2
+       x = rho * chit * h
+       pesc = pesc + wq * exp(-x)
+       if(chit > 0._dp) dep = dep + wq * trap_g(x) * kapt / (rho * chit * (1._dp - albt))
+       alb = alb + wq * albt
+    end do
+  end subroutine trap_bin
+
+  subroutine trap_prepare(deposit)
+
+    ! Build, for the current specific energies, the list of trapped cells and
+    ! for each the expected deposit of the skipped cycles and the CDF of the
+    ! escaping emissivity.  Every rank computes the same tables.
+
+    implicit none
+
+    logical, intent(in) :: deposit
+    character(len=64) :: buf
+    integer :: blen, bstat
+    integer :: ic, s, k, n, nt, idom, jid, idir, n_cand, n_mixed, n_opaque, n_scat
+    real(dp) :: rho, h, hmin, mk, pbar, num, frac, score, best, pe, dp_, ab, amass
+    real(dp), allocatable :: ec(:), chi_s(:), pbar_list(:)
+    integer, allocatable :: tmp_sp(:)
+    real(dp), allocatable :: tmp_dep(:), tmp_ncyc(:)
+    type(trap_row_t), allocatable :: rows(:)
+    type(grid_cell) :: cell
+    logical :: eligible
+
+    if(.not.trap_checked) then
+       trap_checked = .true.
+       call get_environment_variable('HYPERION_TRAP_PMAX', buf, blen, bstat)
+       if(bstat == 0 .and. blen > 0) then
+          read(buf, *) trap_pmax
+          trap_on = trap_pmax > 0._dp
+       end if
+       call get_environment_variable('HYPERION_TRAP_H', buf, blen, bstat)
+       if(bstat == 0 .and. blen > 0) read(buf, *) trap_hfac
+    end if
+
+    trap_iter_active = .false.
+    if(.not.trap_on) return
+
+    if(compute_specific_energy_spectrum) call error("trap_prepare", "HYPERION_TRAP_PMAX is not implemented together with the specific-energy spectrum")
+
+    if(.not.allocated(trap_tab)) then
+       allocate(trap_tab(n_dust))
+       do s=1,n_dust
+          trap_tab(s)%nu = d(s)%j_nu(1)%x
+          trap_tab(s)%chi = interp1d_loglog(d(s)%nu, d(s)%chi_nu, trap_tab(s)%nu)
+          trap_tab(s)%kappa = interp1d_loglog(d(s)%nu, d(s)%kappa_nu, trap_tab(s)%nu)
+          trap_tab(s)%alb = interp1d_loglog(d(s)%nu, d(s)%albedo_nu, trap_tab(s)%nu)
+       end do
+    end if
+
+    if(allocated(trap_idx)) deallocate(trap_idx, trap_sp, trap_dep, trap_ncyc, trap_row)
+    allocate(trap_idx(geo%n_cells))
+    trap_idx = 0
+    allocate(tmp_sp(geo%n_cells), tmp_dep(geo%n_cells), tmp_ncyc(geo%n_cells), rows(geo%n_cells), pbar_list(geo%n_cells))
+
+    nt = 0
+    n_cand = 0
+    n_mixed = 0
+    n_opaque = 0
+    n_scat = 0
+
+    do ic=1,geo%n_cells
+
+       if(geo%volume(ic) <= 0._dp) cycle
+
+       ! Dominant species of the cell
+       idom = 0
+       best = 0._dp
+       do s=1,n_dust
+          if(density(ic, s) > 0._dp) then
+             score = density(ic, s) * sum(trap_tab(s)%chi) / real(size(trap_tab(s)%chi), dp)
+             if(score > best) then
+                best = score
+                idom = s
+             end if
+          end if
+       end do
+       if(idom == 0) cycle
+       n_cand = n_cand + 1
+
+       ! Every other species must be negligible (< 5 %) at every node
+       eligible = .true.
+       do s=1,n_dust
+          if(s == idom .or. density(ic, s) <= 0._dp) cycle
+          chi_s = interp1d_loglog(d(s)%nu, d(s)%chi_nu, trap_tab(idom)%nu)
+          if(any(density(ic, s) * chi_s > 0.05_dp * density(ic, idom) * trap_tab(idom)%chi)) then
+             eligible = .false.
+             exit
+          end if
+       end do
+       if(.not.eligible) then
+          n_mixed = n_mixed + 1
+          cycle
+       end if
+
+       rho = density(ic, idom)
+       cell = new_grid_cell(ic, geo)
+       hmin = huge(1._dp)
+       do idir=1,geo%n_dim
+          hmin = min(hmin, cell_width(cell, idir))
+       end do
+       h = trap_hfac * hmin
+
+       jid = jnu_var_id(ic, idom)
+       frac = jnu_var_frac(ic, idom)
+       n = size(trap_tab(idom)%nu)
+
+       allocate(ec(n))
+       ec(1) = 0._dp
+       pbar = 0._dp
+       num = 0._dp
+       amass = 0._dp
+       do k=1,n-1
+          mk = (1._dp - frac) * (d(idom)%j_nu(jid)%cdf(k+1) - d(idom)%j_nu(jid)%cdf(k)) &
+               & + frac * (d(idom)%j_nu(jid+1)%cdf(k+1) - d(idom)%j_nu(jid+1)%cdf(k))
+          call trap_bin(trap_tab(idom)%chi(k), trap_tab(idom)%chi(k+1), &
+               &        trap_tab(idom)%kappa(k), trap_tab(idom)%kappa(k+1), &
+               &        trap_tab(idom)%alb(k), trap_tab(idom)%alb(k+1), rho, h, pe, dp_, ab)
+          pbar = pbar + mk * pe
+          num = num + mk * dp_
+          amass = amass + mk * ab
+          ec(k+1) = ec(k) + mk * pe
+       end do
+
+       if(pbar >= trap_pmax .or. pbar < 1.e-30_dp) then
+          if(pbar < 1.e-30_dp) n_opaque = n_opaque + 1
+          deallocate(ec)
+          cycle
+       end if
+       if(amass > 0.05_dp) then
+          n_scat = n_scat + 1
+          deallocate(ec)
+          cycle
+       end if
+
+       nt = nt + 1
+       trap_idx(ic) = nt
+       tmp_sp(nt) = idom
+       tmp_dep(nt) = num / pbar
+       tmp_ncyc(nt) = (1._dp - pbar) / pbar
+       pbar_list(nt) = pbar
+       ec = ec / ec(n)
+       call move_alloc(ec, rows(nt)%ecdf)
+
+    end do
+
+    allocate(trap_sp(nt), trap_dep(nt), trap_ncyc(nt), trap_row(nt))
+    trap_sp = tmp_sp(1:nt)
+    trap_dep = tmp_dep(1:nt)
+    trap_ncyc = tmp_ncyc(1:nt)
+    do k=1,nt
+       call move_alloc(rows(k)%ecdf, trap_row(k)%ecdf)
+    end do
+
+    trap_deposit = deposit
+    trap_iter_active = .true.
+    trap_n_calls = 0_idp
+    trap_sum_ncyc = 0._dp
+
+    if(main_process()) then
+       write(*,'(" [trap] ",I0," of ",I0," cells with one dominant species are trapped (P < ",ES8.1,", h = ",F5.2," x thinnest width); ",I0," mixed-species, ",I0," scattering and ",I0," fully opaque cells left alone")') &
+            & nt, n_cand, trap_pmax, trap_hfac, n_mixed, n_scat, n_opaque
+       if(nt > 0) write(*,'(" [trap] P min / median / max ",3ES10.2,";  expected cycles skipped per absorption: median ",ES10.2,", max ",ES10.2)') &
+            & minval(pbar_list(1:nt)), pbar_list(max(1,nt/2)), maxval(pbar_list(1:nt)), trap_ncyc(max(1,nt/2)), maxval(trap_ncyc)
+    end if
+
+  end subroutine trap_prepare
+
+  logical function trap_emit(ic, id_abs, energy, nu, a) result(applied)
+
+    ! Called at an absorption.  If the cell is trapped and the absorber is its
+    ! dominant species, deposit the skipped cycles and draw the re-emitted
+    ! frequency from the escaping emissivity; direction isotropic.
+
+    implicit none
+
+    integer, intent(in) :: ic, id_abs
+    real(dp), intent(in) :: energy
+    real(dp), intent(out) :: nu
+    type(angle3d_dp), intent(out) :: a
+    integer :: it, k, n
+    real(dp) :: xi, t, e1, e2
+
+    applied = .false.
+    nu = 0._dp
+    if(.not.trap_iter_active) return
+    it = trap_idx(ic)
+    if(it == 0) return
+    if(id_abs /= trap_sp(it)) return
+
+    n = size(trap_row(it)%ecdf)
+    call random(xi)
+    k = locate(trap_row(it)%ecdf, xi)
+    k = max(1, min(k, n - 1))
+    e1 = trap_row(it)%ecdf(k)
+    e2 = trap_row(it)%ecdf(k+1)
+    if(e2 > e1) then
+       t = (xi - e1) / (e2 - e1)
+    else
+       t = 0.5_dp
+    end if
+    t = max(0._dp, min(1._dp, t))
+    nu = trap_tab(id_abs)%nu(k) * (trap_tab(id_abs)%nu(k+1) / trap_tab(id_abs)%nu(k))**t
+
+    call random_sphere_angle3d(a)
+
+    if(trap_deposit) specific_energy_sum(ic, id_abs) = specific_energy_sum(ic, id_abs) + trap_dep(it) * energy
+
+    trap_n_calls = trap_n_calls + 1_idp
+    trap_sum_ncyc = trap_sum_ncyc + trap_ncyc(it)
+    applied = .true.
+
+  end function trap_emit
+
+  subroutine trap_report()
+    implicit none
+    if(trap_iter_active .and. main_process()) then
+       if(trap_n_calls > 0) then
+          write(*,'(" [trap] rank 0: ",I0," accelerated absorptions, mean expected cycles skipped ",ES10.3)') &
+               & trap_n_calls, trap_sum_ncyc / real(trap_n_calls, dp)
+       else
+          write(*,'(" [trap] rank 0: no accelerated absorptions")')
+       end if
+    end if
+    trap_iter_active = .false.
+  end subroutine trap_report
 
   real(dp) elemental function difference_ratio(a, b)
     implicit none

@@ -77,6 +77,11 @@ module type_photon
 
      integer :: face_id = 0
 
+     ! TES (trapped-cell escape sampling): set by interact() when the emission was
+     ! drawn from the escaping part of a trapped cell's emissivity; the next leg
+     ! is then conditioned to cross the cell wall (see trap_tau_wall)
+     logical :: trap_exit = .false.
+
   end type photon
 
 end module type_photon

@@ -19,6 +19,7 @@ module grid_propagate
   public :: grid_integrate_noenergy
   public :: grid_escape_tau
   public :: grid_escape_column_density
+  public :: trap_tau_wall
 
   integer :: id
 
@@ -31,6 +32,35 @@ contains
     logical,intent(in) :: debug_flag
     debug = debug_flag
   end subroutine grid_propagate_debug
+
+  subroutine trap_tau_wall(p, tau)
+
+    ! TES: after a trapped-cell re-emission the next leg is conditioned to leave
+    ! the cell, i.e. its optical depth is the optical depth to the wall plus the
+    ! usual exponential draw.
+
+    implicit none
+
+    type(photon), intent(inout) :: p
+    real(dp), intent(inout) :: tau
+    real(dp) :: tmin, chi_rho_total
+    type(wall_id) :: id_min
+    logical :: radial
+
+    if(.not.p%trap_exit) return
+    p%trap_exit = .false.
+
+    radial = (p%r .dot. p%v) > 0.
+    call find_wall(p, radial, tmin, id_min)
+    if(id_min == no_wall) return
+
+    chi_rho_total = 0._dp
+    do id=1,n_dust
+       chi_rho_total = chi_rho_total + p%current_chi(id) * density(p%icell%ic, id)
+    end do
+    tau = tau + chi_rho_total * tmin
+
+  end subroutine trap_tau_wall
 
   subroutine grid_integrate(p,tau_required,tau_achieved)
 
