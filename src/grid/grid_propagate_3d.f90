@@ -5,7 +5,7 @@ module grid_propagate
   use type_grid_cell
   use dust_main, only : n_dust
   use grid_geometry, only : escaped, find_wall, in_correct_cell, next_cell, opposite_wall
-  use grid_physics, only : specific_energy_sum, density, n_photons, last_photon_id
+  use grid_physics, only : specific_energy_sum, density, n_photons, last_photon_id, pda_e1, pda_e2
   use sources
   use counters
   use settings, only : frac_check => propagation_check_frequency
@@ -72,6 +72,10 @@ contains
     if(allocated(n_photons)) then
        if(last_photon_id(p%icell%ic).ne.p%id) then
           n_photons(p%icell%ic) = n_photons(p%icell%ic) + 1
+          if(allocated(pda_e1)) then
+             pda_e1(p%icell%ic) = pda_e1(p%icell%ic) + p%energy
+             pda_e2(p%icell%ic) = pda_e2(p%icell%ic) + p%energy * p%energy
+          end if
           last_photon_id(p%icell%ic) = p%id
        end if
     end if
@@ -153,6 +157,10 @@ contains
           if(allocated(n_photons)) then
              if(last_photon_id(p%icell%ic).ne.p%id) then
                 n_photons(p%icell%ic) = n_photons(p%icell%ic) + 1
+                if(allocated(pda_e1)) then
+                   pda_e1(p%icell%ic) = pda_e1(p%icell%ic) + p%energy
+                   pda_e2(p%icell%ic) = pda_e2(p%icell%ic) + p%energy * p%energy
+                end if
                 last_photon_id(p%icell%ic) = p%id
              end if
           end if

@@ -268,6 +268,7 @@ contains
     integer(idp) :: dummy_idp
     real(dp),allocatable :: tmp_2d(:,:)
     integer(idp),allocatable :: tmp_int_1d(:)
+    real(dp),allocatable :: tmp_1d(:)
 
     if(main_process()) then
        allocate(tmp_2d(size(specific_energy_sum,1),size(specific_energy_sum,2)))
@@ -286,6 +287,20 @@ contains
           deallocate(tmp_int_1d)
        else
           call mpi_reduce(n_photons, dummy_idp, size(n_photons), mpi_integer8, mpi_sum, rank_main, mpi_comm_world, ierr)
+       end if
+    end if
+
+    if(allocated(pda_e1)) then
+       if(main_process()) then
+          allocate(tmp_1d(size(pda_e1)))
+          call mpi_reduce(pda_e1, tmp_1d, size(pda_e1), mpi_real8, mpi_sum, rank_main, mpi_comm_world, ierr)
+          pda_e1 = tmp_1d
+          call mpi_reduce(pda_e2, tmp_1d, size(pda_e2), mpi_real8, mpi_sum, rank_main, mpi_comm_world, ierr)
+          pda_e2 = tmp_1d
+          deallocate(tmp_1d)
+       else
+          call mpi_reduce(pda_e1, dummy_dp, size(pda_e1), mpi_real8, mpi_sum, rank_main, mpi_comm_world, ierr)
+          call mpi_reduce(pda_e2, dummy_dp, size(pda_e2), mpi_real8, mpi_sum, rank_main, mpi_comm_world, ierr)
        end if
     end if
 

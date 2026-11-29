@@ -104,6 +104,7 @@ contains
     integer :: ipda
     type(grid_cell), allocatable :: pda_cells(:)
     integer,allocatable :: id_pda_cell(:)
+    integer(idp),allocatable :: n_count(:)
 
     character(len=32) :: envval
     integer :: envlen, envstat
@@ -124,12 +125,27 @@ contains
     end if
     call system_clock(clock0, clock_rate)
 
-    mean_n_photons = sum(n_photons) / size(n_photons)
+    allocate(n_count(geo%n_cells))
+    if(allocated(pda_e1)) then
+       ! effective number of packets (sum e)^2 / sum e^2 per cell: a packet counts by its energy, so
+       ! packets that carry a negligible share of a cell's heating (e.g. a weak external field
+       ! sampled evenly with the star) do not take the cell out of the PDA.  With equal-energy
+       ! packets (one source, or no even sampling) this is n_photons exactly.
+       where(pda_e2 > 0._dp)
+          n_count = nint(pda_e1 ** 2 / pda_e2, idp)
+       elsewhere
+          n_count = 0
+       end where
+    else
+       n_count = n_photons
+    end if
+
+    mean_n_photons = sum(n_count) / size(n_count)
 
     allocate(specific_energy_prev(geo%n_cells, n_dust))
     allocate(do_pda(geo%n_cells))
 
-    do_pda = n_photons < max(30,ceiling(threshold_pda*mean_n_photons)) .and. sum(density, dim=2) > 0._dp
+    do_pda = n_count < max(30,ceiling(threshold_pda*mean_n_photons)) .and. sum(density, dim=2) > 0._dp
 
     call check_allowed_pda(do_pda)
 

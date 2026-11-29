@@ -35,6 +35,9 @@ module grid_physics
   ! Variable quantities (made public for MPI)
   integer(idp),allocatable, public :: n_photons(:)
   integer(idp),allocatable, public :: last_photon_id(:)
+  ! HYPERION_PDA_COUNT=energy: sums of the energy and squared energy of the distinct packets
+  ! counted in n_photons, for the PDA's energy-weighted effective packet count (grid_pda)
+  real(dp),allocatable, public :: pda_e1(:), pda_e2(:)
   real(dp),allocatable, public :: specific_energy(:,:)
   real(dp),allocatable, public :: specific_energy_sum(:,:)
   real(dp),allocatable, public :: specific_energy_additional(:,:)
@@ -95,6 +98,8 @@ contains
 
     integer(hid_t),intent(in) :: group
     logical,intent(in) :: use_mrw, use_pda
+    character(len=32) :: envval
+    integer :: envlen, envstat
 
     ! Density
     allocate(density(geo%n_cells, n_dust))
@@ -222,6 +227,18 @@ contains
        allocate(last_photon_id(geo%n_cells))
        last_photon_id = 0
 
+    end if
+
+    ! PDA cell selection by the energy-weighted packet count (HYPERION_PDA_COUNT=energy)
+    if(use_pda) then
+       call get_environment_variable('HYPERION_PDA_COUNT', envval, envlen, envstat)
+       if(envstat == 0) then
+          if(trim(envval) /= 'energy') call error("setup_grid_physics", "HYPERION_PDA_COUNT must be 'energy' or unset")
+          allocate(pda_e1(geo%n_cells), pda_e2(geo%n_cells))
+          pda_e1 = 0._dp
+          pda_e2 = 0._dp
+          if(main_process()) write(*,'(" [pda] HYPERION_PDA_COUNT = energy (cells selected by the energy-weighted packet count)")')
+       end if
     end if
 
     ! Create PDF for absorption in each cell
