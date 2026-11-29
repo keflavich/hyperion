@@ -4,7 +4,7 @@ module setup
   use mpi_core
   use mpi_hdf5_io
 
-  use grid_physics, only : setup_grid_physics, pda_e1, pda_ns, pda_esrc, pda_count_mode
+  use grid_physics, only : setup_grid_physics, pda_e1, pda_ns, pda_esrc, pda_count_mode, pda_src_internal
   use grid_geometry, only : setup_grid_geometry, geo
   use sources
   use dust_main
@@ -199,10 +199,15 @@ contains
     call setup_sources(g_sources)
     call mp_close_group(g_sources)
 
-    if(allocated(pda_e1) .and. pda_count_mode == 'source') then
-       allocate(pda_ns(geo%n_cells, n_sources), pda_esrc(n_sources))
+    if(allocated(pda_e1) .and. (pda_count_mode == 'source' .or. pda_count_mode == 'internal') .and. n_sources > 0) then
+       allocate(pda_ns(geo%n_cells, n_sources), pda_esrc(n_sources), pda_src_internal(n_sources))
        pda_ns = 0
        pda_esrc = 0._dp
+       ! external sources (extern_sph = 5, extern_box = 6) are left out of the internal count
+       pda_src_internal = s%type /= 5 .and. s%type /= 6
+       if(.not. any(pda_src_internal)) pda_src_internal = .true.
+       if(main_process() .and. pda_count_mode == 'internal') write(*,'(" [pda] internal sources counted: ",I0," of ",I0)') &
+            & count(pda_src_internal), n_sources
     end if
 
     ! If no sources have been set up, give an error if we are not in raytracing only mode

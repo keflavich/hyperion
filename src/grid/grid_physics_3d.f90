@@ -43,6 +43,8 @@ module grid_physics
   integer(idp),allocatable, public :: pda_ns(:,:)
   real(dp),allocatable, public :: pda_esrc(:)
   character(len=8), public :: pda_count_mode = ''
+  ! HYPERION_PDA_COUNT=internal: per source, whether it is internal (not extern_sph / extern_box); set in setup_rt
+  logical,allocatable, public :: pda_src_internal(:)
   real(dp),allocatable, public :: specific_energy(:,:)
   real(dp),allocatable, public :: specific_energy_sum(:,:)
   real(dp),allocatable, public :: specific_energy_additional(:,:)
@@ -239,8 +241,8 @@ contains
        call get_environment_variable('HYPERION_PDA_COUNT', envval, envlen, envstat)
        if(envstat == 0) then
           pda_count_mode = trim(envval)
-          if(pda_count_mode /= 'energy' .and. pda_count_mode /= 'source') &
-               & call error("setup_grid_physics", "HYPERION_PDA_COUNT must be 'energy', 'source' or unset")
+          if(pda_count_mode /= 'energy' .and. pda_count_mode /= 'source' .and. pda_count_mode /= 'internal') &
+               & call error("setup_grid_physics", "HYPERION_PDA_COUNT must be 'energy', 'source', 'internal' or unset")
           allocate(pda_e1(geo%n_cells))
           pda_e1 = 0._dp
           if(pda_count_mode == 'energy') then

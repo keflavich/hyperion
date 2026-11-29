@@ -139,18 +139,29 @@ contains
        elsewhere
           n_count = 0
        end where
+    else if(pda_count_mode == 'internal') then
+       ! stock rule on the packets of internal sources only: an external field's packets (sampled evenly
+       ! with the star) are invisible to the cell selection, which is then the no-field selection as the
+       ! field goes to zero; field heating reaches PDA cells through their boundary temperatures.  With
+       ! no external source this is n_photons exactly.
+       n_count = 0
+       do is = 1, size(pda_ns, 2)
+          if(pda_src_internal(is)) n_count = n_count + pda_ns(:, is)
+       end do
     else
        n_count = n_photons
     end if
 
     mean_n_photons = sum(n_count) / size(n_count)
+    if(pda_count_mode == 'internal') write(*,'(" [pda] internal count: threshold ",I0," packets")') &
+         & max(30,ceiling(threshold_pda*mean_n_photons))
 
     allocate(specific_energy_prev(geo%n_cells, n_dust))
     allocate(do_pda(geo%n_cells))
 
     do_pda = n_count < max(30,ceiling(threshold_pda*mean_n_photons)) .and. sum(density, dim=2) > 0._dp
 
-    if(allocated(pda_ns)) then
+    if(pda_count_mode == 'source') then
        ! per-source rule: a cell is in the PDA if some source has fewer packets there than the stock
        ! threshold computed from that source's own counts, n_s < N_s, while N_s of its packets would carry
        ! more energy than all the packets that did visit the cell, N_s e_s > sum e.  The packets of a
