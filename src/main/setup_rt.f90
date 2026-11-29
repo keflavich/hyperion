@@ -4,8 +4,8 @@ module setup
   use mpi_core
   use mpi_hdf5_io
 
-  use grid_physics, only : setup_grid_physics
-  use grid_geometry, only : setup_grid_geometry
+  use grid_physics, only : setup_grid_physics, pda_e1, pda_ns, pda_esrc, pda_count_mode
+  use grid_geometry, only : setup_grid_geometry, geo
   use sources
   use dust_main
   use type_dust
@@ -198,6 +198,12 @@ contains
     g_sources = mp_open_group(input_handle, '/Sources')
     call setup_sources(g_sources)
     call mp_close_group(g_sources)
+
+    if(allocated(pda_e1) .and. pda_count_mode == 'source') then
+       allocate(pda_ns(geo%n_cells, n_sources), pda_esrc(n_sources))
+       pda_ns = 0
+       pda_esrc = 0._dp
+    end if
 
     ! If no sources have been set up, give an error if we are not in raytracing only mode
     if(n_sources == 0) then

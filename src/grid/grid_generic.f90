@@ -6,7 +6,7 @@ module grid_generic
 
   use grid_io, only : write_grid_3d, write_grid_4d
   use grid_geometry, only : geo
-  use grid_physics, only : n_photons, last_photon_id, pda_e1, pda_e2, specific_energy_sum, specific_energy, density, density_original
+  use grid_physics, only : n_photons, last_photon_id, pda_e1, pda_e2, pda_ns, pda_esrc, specific_energy_sum, specific_energy, density, density_original
   use settings, only : output_n_photons, output_specific_energy, output_density, output_density_diff, physics_io_type
 
   implicit none
@@ -24,6 +24,8 @@ contains
     if(allocated(last_photon_id)) last_photon_id = 0
     if(allocated(pda_e1)) pda_e1 = 0._dp
     if(allocated(pda_e2)) pda_e2 = 0._dp
+    if(allocated(pda_ns)) pda_ns = 0
+    if(allocated(pda_esrc)) pda_esrc = 0._dp
     if(allocated(specific_energy_sum)) specific_energy_sum = 0._dp
   end subroutine grid_reset_energy
 

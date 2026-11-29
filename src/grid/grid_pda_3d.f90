@@ -105,6 +105,9 @@ contains
     type(grid_cell), allocatable :: pda_cells(:)
     integer,allocatable :: id_pda_cell(:)
     integer(idp),allocatable :: n_count(:)
+    integer :: is, n_need
+    integer(idp) :: nsum
+    real(dp) :: e_src
 
     character(len=32) :: envval
     integer :: envlen, envstat
@@ -126,7 +129,7 @@ contains
     call system_clock(clock0, clock_rate)
 
     allocate(n_count(geo%n_cells))
-    if(allocated(pda_e1)) then
+    if(allocated(pda_e2)) then
        ! effective number of packets (sum e)^2 / sum e^2 per cell: a packet counts by its energy, so
        ! packets that carry a negligible share of a cell's heating (e.g. a weak external field
        ! sampled evenly with the star) do not take the cell out of the PDA.  With equal-energy
@@ -146,6 +149,25 @@ contains
     allocate(do_pda(geo%n_cells))
 
     do_pda = n_count < max(30,ceiling(threshold_pda*mean_n_photons)) .and. sum(density, dim=2) > 0._dp
+
+    if(allocated(pda_ns)) then
+       ! per-source rule: a cell is in the PDA if some source has fewer packets there than the stock
+       ! threshold computed from that source's own counts, n_s < N_s, while N_s of its packets would carry
+       ! more energy than all the packets that did visit the cell, N_s e_s > sum e.  The packets of a
+       ! source that cannot matter there (a weak external field sampled evenly with the star) neither
+       ! keep a cell out of the PDA nor put it in; a cell no packet of a source that would dominate
+       ! has reached stays in.  With one source this is the stock rule exactly.
+       do_pda = .false.
+       do is = 1, size(pda_ns, 2)
+          nsum = sum(pda_ns(:, is))
+          if(nsum == 0) cycle
+          n_need = max(30, ceiling(threshold_pda * real(nsum / size(pda_ns, 1), dp)))
+          e_src = pda_esrc(is) / real(nsum, dp)
+          write(*,'(" [pda] source ",I0,": threshold ",I0," packets, packet energy ",ES10.3)') is, n_need, e_src
+          do_pda = do_pda .or. (pda_ns(:, is) < n_need .and. real(n_need, dp) * e_src > pda_e1)
+       end do
+       do_pda = do_pda .and. sum(density, dim=2) > 0._dp
+    end if
 
     call check_allowed_pda(do_pda)
 

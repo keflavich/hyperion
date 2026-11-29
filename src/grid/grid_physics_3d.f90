@@ -38,6 +38,11 @@ module grid_physics
   ! HYPERION_PDA_COUNT=energy: sums of the energy and squared energy of the distinct packets
   ! counted in n_photons, for the PDA's energy-weighted effective packet count (grid_pda)
   real(dp),allocatable, public :: pda_e1(:), pda_e2(:)
+  ! HYPERION_PDA_COUNT=source: distinct packets per cell and source (pda_ns) and the total energy of each
+  ! source's counted packets (pda_esrc); allocated in setup_rt once the sources are known
+  integer(idp),allocatable, public :: pda_ns(:,:)
+  real(dp),allocatable, public :: pda_esrc(:)
+  character(len=8), public :: pda_count_mode = ''
   real(dp),allocatable, public :: specific_energy(:,:)
   real(dp),allocatable, public :: specific_energy_sum(:,:)
   real(dp),allocatable, public :: specific_energy_additional(:,:)
@@ -233,11 +238,16 @@ contains
     if(use_pda) then
        call get_environment_variable('HYPERION_PDA_COUNT', envval, envlen, envstat)
        if(envstat == 0) then
-          if(trim(envval) /= 'energy') call error("setup_grid_physics", "HYPERION_PDA_COUNT must be 'energy' or unset")
-          allocate(pda_e1(geo%n_cells), pda_e2(geo%n_cells))
+          pda_count_mode = trim(envval)
+          if(pda_count_mode /= 'energy' .and. pda_count_mode /= 'source') &
+               & call error("setup_grid_physics", "HYPERION_PDA_COUNT must be 'energy', 'source' or unset")
+          allocate(pda_e1(geo%n_cells))
           pda_e1 = 0._dp
-          pda_e2 = 0._dp
-          if(main_process()) write(*,'(" [pda] HYPERION_PDA_COUNT = energy (cells selected by the energy-weighted packet count)")')
+          if(pda_count_mode == 'energy') then
+             allocate(pda_e2(geo%n_cells))
+             pda_e2 = 0._dp
+          end if
+          if(main_process()) write(*,'(" [pda] HYPERION_PDA_COUNT = ",A)') trim(pda_count_mode)
        end if
     end if
 
