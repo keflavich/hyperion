@@ -31,10 +31,13 @@ module iteration_lucy
        &                   precompute_jnu_var, &
        &                   update_alpha_inv_planck, &
        &                   update_energy_abs, &
-       &                   sublimate_dust
+       &                   sublimate_dust, &
+       &                   trap_prepare, &
+       &                   trap_report
 
   use grid_propagate, only : grid_escape_tau, &
-       &                     grid_integrate
+       &                     grid_integrate, &
+       &                     trap_tau_wall
 
   use grid_mrw, only : prepare_mrw, &
        &               grid_do_mrw
@@ -118,6 +121,7 @@ contains
     call mp_reset_first()
 
     call precompute_jnu_var()
+    call trap_prepare(.true.)
 
     if(use_mrw) then
        call update_alpha_inv_planck()
@@ -183,6 +187,7 @@ contains
 
              ! Sample a random optical depth and propagate that optical depth
              call random_exp(tau)
+             call trap_tau_wall(p, tau)
              call grid_integrate(p,tau,tau_achieved)
 
              if(p%reabsorbed) then
@@ -258,6 +263,8 @@ contains
     end if
 
     call mp_join()
+
+    call trap_report()
 
     if(main_process()) call perf_footer()
 

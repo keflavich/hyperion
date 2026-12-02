@@ -5,7 +5,7 @@ module grid_propagate
   use type_grid_cell
   use dust_main, only : n_dust
   use grid_geometry, only : escaped, find_wall, in_correct_cell, next_cell, opposite_wall
-  use grid_physics, only : specific_energy_sum, specific_energy_sum_spectrum, log_nu_bin_edges, density, n_photons, last_photon_id
+  use grid_physics, only : specific_energy_sum, specific_energy_sum_spectrum, log_nu_bin_edges, density, n_photons, last_photon_id, trap_cond_note, trap_v3_aim
   use sources
   use counters
   use settings, only : frac_check => propagation_check_frequency, compute_specific_energy_spectrum
@@ -19,6 +19,7 @@ module grid_propagate
   public :: grid_integrate_noenergy
   public :: grid_escape_tau
   public :: grid_escape_column_density
+  public :: trap_tau_wall
 
   integer :: id
 
@@ -31,6 +32,37 @@ contains
     logical,intent(in) :: debug_flag
     debug = debug_flag
   end subroutine grid_propagate_debug
+
+  subroutine trap_tau_wall(p, tau)
+
+    ! TES: after a trapped-cell re-emission the next leg is conditioned to leave
+    ! the cell, i.e. its optical depth is the optical depth to the wall plus the
+    ! usual exponential draw.
+
+    implicit none
+
+    type(photon), intent(inout) :: p
+    real(dp), intent(inout) :: tau
+    real(dp) :: tmin, chi_rho_total
+    type(wall_id) :: id_min
+    logical :: radial
+
+    if(.not.p%trap_exit) return
+    p%trap_exit = .false.
+
+    call trap_v3_aim(p)
+    radial = (p%r .dot. p%v) > 0.
+    call find_wall(p, radial, tmin, id_min)
+    if(id_min == no_wall) return
+
+    chi_rho_total = 0._dp
+    do id=1,n_dust
+       chi_rho_total = chi_rho_total + p%current_chi(id) * density(p%icell%ic, id)
+    end do
+    tau = tau + chi_rho_total * tmin
+    call trap_cond_note(p, tmin)
+
+  end subroutine trap_tau_wall
 
   subroutine grid_integrate(p,tau_required,tau_achieved)
 

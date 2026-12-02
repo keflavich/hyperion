@@ -29,6 +29,7 @@ contains
     real(dp) :: energy_scaling
     logical,optional :: force_scatter
     logical :: force_scatter_val = .false.
+    logical :: trapped
 
     if(present(force_scatter)) force_scatter_val = force_scatter
     
@@ -53,7 +54,18 @@ contains
     end if
     
     if(xi > albedo) then
-       call dust_emit(d(id),jnu_var_id(p%icell%ic,id),jnu_var_frac(p%icell%ic,id),p%nu,p%a,p%s,energy_scaling)
+       trapped = .false.
+       if(trap_on) trapped = trap_emit(p%icell%ic, id, p%energy, p%nu, p%a)
+       if(trapped) then
+          ! TES: expected deposit of the skipped cycles made, frequency drawn from
+          ! the escaping emissivity; the caller conditions the next leg on reaching
+          ! the cell wall (trap_tau_wall)
+          p%s = stokes_dp(1._dp,0._dp,0._dp,0._dp)
+          energy_scaling = 1._dp
+       else
+          call dust_emit(d(id),jnu_var_id(p%icell%ic,id),jnu_var_frac(p%icell%ic,id),p%nu,p%a,p%s,energy_scaling)
+       end if
+       p%trap_exit = trapped
        p%energy = p%energy * energy_scaling
        call update_optconsts(p)
        p%scattered=.false.
