@@ -29,7 +29,7 @@ module grid_physics
   public :: precompute_jnu_var
   public :: tau_inv_planck_to_closest_wall
   public :: specific_energy_converged
-  public :: trap_on, trap_prepare, trap_emit, trap_report, trap_cond_note
+  public :: trap_on, trap_prepare, trap_emit, trap_report, trap_cond_note, trap_v3_aim
 
   ! Density (immutable)
   real(dp),allocatable,target, public :: density(:,:)
@@ -117,6 +117,13 @@ module grid_physics
   !                            to the closest wall of the spherical module also counts the pole cones, so the radius is stored),
   !                            7 sum E*expected skipped cycles
   logical :: trap_fixh2 = .false.
+  ! TES v3 prototype (plan 2026-11-25 "TES V3 PROTOTYPE", 1D spherical grids only): the conditioned leg leaves through the wall nearest to
+  ! the absorption radius (the entry wall) with probability 1 - T and through the far wall with probability T; T per cell from
+  ! HYPERION_TRAP_TFILE (n_cells values, text) or the constant HYPERION_TRAP_TFAR.  The direction is isotropic, conditioned on the first
+  ! wall hit being the chosen wall (rejection sampling).  Cell 0-radius cells (balls) always leave through the outer wall.
+  logical :: trap_v3 = .false.
+  real(dp), allocatable :: trap_tfar(:,:)   ! (n_cells, 2): far-wall probability, column 1 entered at the inner wall, column 2 at the outer wall
+  integer(idp) :: trap_v3_n = 0_idp, trap_v3_nfar = 0_idp, trap_v3_nrej = 0_idp
   logical :: trap_diag = .false.
   character(len=256) :: trap_diag_prefix = ''
   integer :: trap_diag_iter = 0
@@ -839,6 +846,9 @@ contains
     type(trap_row_t), allocatable :: rows(:)
     type(grid_cell) :: cell
     logical :: eligible
+    real(dp) :: tfar_const
+    character(len=512) :: tfile
+    integer :: tunit, itf
 
     if(.not.trap_checked) then
        trap_checked = .true.
@@ -856,6 +866,27 @@ contains
        call get_environment_variable('HYPERION_TRAP_DIAG', trap_diag_prefix, blen, bstat)
        if(bstat == 0 .and. blen > 0) trap_diag = trap_on
        if(trap_fixh2 .and. trap_nch <= 0) call error("trap_prepare", "HYPERION_TRAP_FIXH2 needs HYPERION_TRAP_CHORDS > 0")
+       call get_environment_variable('HYPERION_TRAP_TFAR', buf, blen, bstat)
+       if(bstat == 0 .and. blen > 0 .and. trap_on) then
+          trap_v3 = .true.
+          allocate(trap_tfar(geo%n_cells, 2))
+          read(buf, *) tfar_const
+          trap_tfar = tfar_const
+       end if
+       call get_environment_variable('HYPERION_TRAP_TFILE', tfile, blen, bstat)
+       if(bstat == 0 .and. blen > 0 .and. trap_on) then
+          trap_v3 = .true.
+          if(.not.allocated(trap_tfar)) allocate(trap_tfar(geo%n_cells, 2))
+          open(newunit=tunit, file=trim(tfile), status='old', action='read')
+          do itf = 1, geo%n_cells
+             read(tunit, *) trap_tfar(itf, 1), trap_tfar(itf, 2)
+          end do
+          close(tunit)
+       end if
+       if(trap_v3) then
+          if(geo%n2 /= 1 .or. geo%n3 /= 1 .or. geo%type /= 'sph_pol') call error("trap_prepare", "the TES v3 prototype exit needs a 1D spherical grid (one theta and one phi cell)")
+          if(.not.trap_fixh2) call error("trap_prepare", "the TES v3 prototype exit needs HYPERION_TRAP_FIXH2")
+       end if
     end if
 
     trap_iter_active = .false.
@@ -1069,6 +1100,54 @@ contains
 
   end function trap_emit
 
+  subroutine trap_v3_aim(p)
+    ! TES v3 prototype: replace the isotropic direction of the conditioned leg by one that leaves the cell through the chosen wall.
+    implicit none
+    type(photon), intent(inout) :: p
+    integer :: ic, i1, itry
+    real(dp) :: r1, r2, rr, xi, tmin
+    logical :: far, near_inner, want_inner, ok, radial
+    type(wall_id) :: id_min
+
+    if(.not.trap_v3) return
+    ic = p%icell%ic
+    i1 = p%icell%i1
+    r1 = geo%w1(i1)
+    r2 = geo%w1(i1 + 1)
+    rr = sqrt(p%r%x * p%r%x + p%r%y * p%r%y + p%r%z * p%r%z)
+    call random(xi)
+    near_inner = (rr - r1) < (r2 - rr)
+    ! the wall nearest the absorption point stands in for the wall the packet came in through
+    if(near_inner) then
+       far = xi < trap_tfar(ic, 1)
+    else
+       far = xi < trap_tfar(ic, 2)
+    end if
+    if(r1 <= 0._dp) then
+       want_inner = .false.
+       far = .true.
+    else
+       want_inner = (near_inner .neqv. far)
+    end if
+    trap_v3_n = trap_v3_n + 1_idp
+    if(far) trap_v3_nfar = trap_v3_nfar + 1_idp
+    do itry = 1, 100000
+       radial = (p%r .dot. p%v) > 0.
+       call find_wall(p, radial, tmin, id_min)
+       if(id_min == no_wall) return
+       if(want_inner) then
+          ok = (id_min%w1 == -1)
+       else
+          ok = (id_min%w1 == +1)
+       end if
+       if(ok) return
+       trap_v3_nrej = trap_v3_nrej + 1_idp
+       call random_sphere_angle3d(p%a)
+       call angle3d_to_vector3d(p%a, p%v)
+    end do
+    call error("trap_v3_aim", "no direction reaches the chosen wall")
+  end subroutine trap_v3_aim
+
   subroutine trap_cond_note(p, tmin)
     ! Called by trap_tau_wall for a conditioned leg that will cross the cell wall after tmin: the stock deposit it will make in its
     ! own cell is tmin * kappa * E per species.  HYPERION_TRAP_FIXH2 takes it back; HYPERION_TRAP_DIAG records it.
@@ -1105,6 +1184,13 @@ contains
        open(newunit=u, file=trim(fn), access='stream', form='unformatted', status='replace')
        write(u) int(geo%n_cells, 8), int(n_dust, 8), trap_dg, specific_energy_sum
        close(u)
+    end if
+    if(trap_iter_active .and. main_process() .and. trap_v3 .and. trap_v3_n > 0) then
+       write(*,'(" [trap] rank 0 v3 exit: ",I0," exits, far-wall fraction ",F7.4,", rejected directions per exit ",F6.2)') &
+            & trap_v3_n, real(trap_v3_nfar, dp) / real(trap_v3_n, dp), real(trap_v3_nrej, dp) / real(trap_v3_n, dp)
+       trap_v3_n = 0_idp
+       trap_v3_nfar = 0_idp
+       trap_v3_nrej = 0_idp
     end if
     if(trap_iter_active .and. main_process()) then
        if(trap_n_calls > 0) then
